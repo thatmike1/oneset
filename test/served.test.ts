@@ -1,7 +1,9 @@
 // the served files: the CLI run as a child process, the skill, the browser client, the setup
 // page, and `base` and `url` moving all of them
+
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -415,6 +417,29 @@ describe("the browser client's listeners", () => {
 });
 
 describe("the setup page", () => {
+  test("carries its own CSP allowing exactly its one script, over a stricter one the app sets first", async () => {
+    const handle = doors(notesRegistry(), { name: "notes", quiet: true });
+    const app = await serve(async (req, res) => {
+      // an app that sets a strict policy on every response before it routes
+      res.setHeader("content-security-policy", "default-src 'self'; script-src 'self'");
+      return handle(req, res);
+    });
+    try {
+      const res = await raw(app.port, { path: "/setup" });
+      const csp = String(res.headers["content-security-policy"]);
+      const script = /<script>\n([\s\S]*?)<\/script>/.exec(res.text)?.[1] ?? "";
+      const hash = createHash("sha256").update(script).digest("base64");
+      assert.match(csp, /^default-src 'none';/);
+      assert.ok(csp.includes(`script-src 'sha256-${hash}'`), csp);
+      assert.equal((res.text.match(/<script/g) ?? []).length, 1);
+      // the app's own policy still holds everywhere else
+      const other = await raw(app.port, { path: "/api/actions" });
+      assert.equal(other.headers["content-security-policy"], "default-src 'self'; script-src 'self'");
+    } finally {
+      await app.close();
+    }
+  });
+
   test("gives the MCP line, the JSON config, the CLI line and the skill line, escaped", async () => {
     const app = await serve(doors(notesRegistry(), { name: "notes <&>" }));
     try {

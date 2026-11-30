@@ -1,5 +1,6 @@
 // the files the doors serve: the CLI and the browser client with the app's name and address
 // filled in, the skill generated from the MCP door's tools, and the setup page
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { type CatalogEntry, JOB_WAIT_DEFAULT } from "../core.ts";
 
@@ -133,6 +134,26 @@ const escapeHtml = (s: string) =>
     (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] ?? c,
   );
 
+/** the setup page's one script, the copy buttons */
+const SETUP_SCRIPT = `  for (const button of document.querySelectorAll("button")) {
+    button.addEventListener("click", async () => {
+      await navigator.clipboard.writeText(button.previousElementSibling.textContent);
+      button.textContent = "Copied";
+      setTimeout(() => (button.textContent = "Copy"), 1500);
+    });
+  }
+`;
+
+/**
+ * the setup page's own Content-Security-Policy: its inline styles and that one script by hash, and
+ * nothing else. Sent with the page, it replaces a stricter policy the app sets on every response,
+ * which would block the copy buttons
+ */
+export const SETUP_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; " +
+  `script-src 'sha256-${createHash("sha256").update(SETUP_SCRIPT).digest("base64")}'; ` +
+  "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
 export function setupPage(app: AppInfo): string {
   const lines = setupLines(app);
   const block = (title: string, text: string, note = "") => `
@@ -178,14 +199,7 @@ export function setupPage(app: AppInfo): string {
     "The HTTP API as an OpenAPI 3.1 document, for tools and clients that read one.",
   )}
 <script>
-  for (const button of document.querySelectorAll("button")) {
-    button.addEventListener("click", async () => {
-      await navigator.clipboard.writeText(button.previousElementSibling.textContent);
-      button.textContent = "Copied";
-      setTimeout(() => (button.textContent = "Copy"), 1500);
-    });
-  }
-</script>
+${SETUP_SCRIPT}</script>
 </body>
 </html>
 `;

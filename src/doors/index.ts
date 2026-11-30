@@ -3,7 +3,15 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AnyAction, Change, DoorOptions, Registry } from "../core.ts";
 import { ActionError } from "../errors.ts";
-import { type AppInfo, browserSource, cliSource, setupPage, skillMarkdown, slugOf } from "./files.ts";
+import {
+  type AppInfo,
+  browserSource,
+  cliSource,
+  SETUP_CSP,
+  setupPage,
+  skillMarkdown,
+  slugOf,
+} from "./files.ts";
 import { createGuard, type GuardOptions, isLoopback } from "./guard.ts";
 import { mcp, sendRefusal } from "./mcp.ts";
 import { openapi } from "./openapi.ts";
@@ -325,6 +333,7 @@ export function doors<R extends Registry<any, any, any, any, any>>(
         case "setup":
           sendText(res, 200, "text/html; charset=utf-8", setupPage(appInfo(req)), {
             "x-content-type-options": "nosniff",
+            "content-security-policy": SETUP_CSP,
             "referrer-policy": "same-origin",
           });
           break;

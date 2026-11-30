@@ -2,9 +2,9 @@
 
 Write your Node app's actions once. The person uses them through the page, their agent through MCP or a CLI, and scripts through HTTP, all from one mount on the `node:http` server the app already has.
 
-One `defineAction` gives you a browser client with a live change stream, an HTTP API, an MCP server, a downloadable CLI, a Claude Code skill and a `/setup` page with the lines to paste. Each way in is called a door. There is no model, agent or framework inside, and `zod` is the only dependency, as a peer.
+One `defineAction` gives you a browser client with a live change stream, an HTTP API with an OpenAPI document, an MCP server over HTTP or stdio, a downloadable CLI, a Claude Code skill and a `/setup` page with the lines to paste. Each way in is called a door. There is no model, agent or framework inside, and `zod` is the only dependency, as a peer.
 
-Pick it when the app already exists and you want an agent to reach it without adopting a framework. Starting a new agent-first app, or need stdio MCP, OpenAPI or tRPC? See [oneset, Agent-Native or Silkweave](#oneset-agent-native-or-silkweave).
+Pick it when the app already exists and you want an agent to reach it without adopting a framework. Starting a new agent-first app, or need tRPC or a serverless deploy? See [oneset, Agent-Native or Silkweave](#oneset-agent-native-or-silkweave).
 
 ## Quick start
 
@@ -83,6 +83,8 @@ Run it:
 node server.mjs
 ```
 
+The mount answers its own paths (the table below) before the app's routes see a request, so an app with a `/setup` or `/mcp` of its own passes `base: "/kit"` to keep them apart. Without a `base` it says once on stderr which root paths it took.
+
 Open `http://localhost:3000/` for the page and add a note. Then open `http://localhost:3000/setup`. It has the lines to paste once so an agent can use the same two actions: an MCP server (for Claude Code or any other client), a CLI, and a Claude Code skill. For Claude Code that line is
 
 ```sh
@@ -106,6 +108,7 @@ From a checkout of this repo, the same example runs with `pnpm install && pnpm b
 | Path | What |
 | --- | --- |
 | `GET /api/actions` | the catalog: `{ app, actions: [{ name, tool, area, summary, mutates, long?, inputSchema }] }` |
+| `GET /api/openapi.json` | the same catalog as an OpenAPI 3.1 document: a `POST` per action with its input schema as the body, the `{ result }`, `{ job }` and `{ error }` envelopes, a bearer key when the app signs callers in |
 | `POST /api/actions/<name>` | a run: `{ result }`, or `{ error: { code, message, issues? } }` with the error's status; a long action answers 202 `{ job }` |
 | `POST /mcp` | the MCP door (stateless streamable HTTP, hand-written; the SDK is a dev dependency only) |
 | `GET /cli/<name>.mjs` | a zero-dependency CLI with the app's name and address filled in |
@@ -114,7 +117,7 @@ From a checkout of this repo, the same example runs with `pnpm install && pnpm b
 | `GET /api/actions/stream` | a server-sent `change` event to every subscriber after every successful outermost mutating run (a long one's when its job finishes): `{ action, door }` if the subscriber's caller may run that action, a bare `{ changed: true }` if not, `job` only for the job's owner |
 | `GET /setup` | the MCP, CLI and skill lines to paste once |
 
-A `base` option moves them all under a prefix.
+A `base` option moves them all under a prefix, and `handle.paths` lists them, base included.
 
 In Express or another framework built on `node:http`, call it as middleware before any body parser: `app.use(async (req, res, next) => { if (!(await handle(req, res))) next(); })`.
 
@@ -140,25 +143,73 @@ The contract:
 - **App code and nested runs** run inline: `reg.run` and a call from inside another action return the result (a promise), with no job. The job belongs to the door call; a nested job would detach the work from the outer action and hand its code a ticket it did not ask for. An app-written door from `reg.door` does start jobs; `door.starts(name)` says when.
 - **Guidance.** When any action is long (an app's own `job.get` with no long action gets none of this), the MCP `instructions` get a paragraph after the app's own, the served skill a "Long actions" section and `(long)` on the tool, and the CLI's `actions` and `help` say so. An app with a long action needs nothing else; an app with its own action named `job.get` (or `job_get`) is refused at `createRegistry`, since oneset's reader takes that name.
 
+## MCP over stdio
+
+A client that starts the app's own process (`claude mcp add notes -- node mcp.mjs`, or a desktop app's config) talks MCP on stdin and stdout. `stdio(reg, options)` from `oneset/doors` serves the same tools, instructions and errors as the HTTP door, for one caller fixed at start, since whoever launched the process is the one calling:
+
+```js
+// mcp.mjs: the notes app's actions over stdio
+import { stdio } from "oneset/doors";
+import { reg } from "./actions.mjs";
+
+stdio(reg, { name: "notes", instructions: "...", caller: "me" });
+```
+
+It takes the HTTP MCP door's `list`, `describe`, `render`, `draft` and `version`, plus `input` and `output` streams (default `process.stdin` and `process.stdout`). A registry with a typed caller must pass one. Requests answer as they finish, a request the client cancels gets no answer, and `closed` settles when the input ends. stdout carries the protocol, so the app logs to stderr. The registry is the app's own module, so this process works on the same store as the server, and its writes are changes the server does not hear unless the app announces them with `reg.changed`.
+
+## Another app's actions
+
+A connector, or a second MCP server, that forwards another oneset app's actions reads them from that app instead of restating their schemas:
+
+```js
+import { createRegistry } from "oneset";
+import { remoteActions } from "oneset/remote";
+
+const shopping = await remoteActions({
+  url: "http://127.0.0.1:8098",
+  headers: { authorization: `Bearer ${process.env.SHOPPING_KEY}` },
+  only: ["list.add", "list.read"],
+  rename: (name) => `shopping.${name}`,
+});
+const reg = createRegistry([...myActions, ...shopping]);
+```
+
+Each definition keeps the far side's summary, area, `mutates` and `long`, shows its JSON Schema as it is (`inputSchema` on the definition) and runs as one `POST` there; the far side validates, and its errors come back with their own status, code, message and issues. A long action there is long here too: its job here waits on the far side's job. `headers` may be a function of the run's context, for a key per caller. An app that is down makes `remoteActions` throw at start and a later run answer `502 remote_unreachable`.
+
+`inputSchema` works for any action whose schema comes from somewhere else: the doors show it instead of one made from `input`, which still validates (`z.looseObject({})` lets everything through to a far side that checks it).
+
 ## The pieces
 
 - **Naming actions in text.** Write the MCP spelling (`look_roll`) in `instructions` and anything else an agent reads: the MCP tools use it, the skill lists it for both, and the CLI takes it as well as the dotted name (`myapp look_roll --for x`).
 - `kit<Caller, RunCtx, Fields?, ExtraInput?>()` returns a typed `defineAction` and `createRegistry`. The untyped ones are exported directly.
 - `createRegistry(definitions, hooks)` takes one list (a repeated name throws) and the hooks `schema(def)`, `allow(def, caller)`, `around(def, input, caller, next, info)`, `error(problem)` and, for long actions, `jobOwner(caller)` and the `jobs` settings. `allow` decides synchronously: an `allow` typed to return a promise does not compile (a `() => void` helper still does), and one that returns a promise at run time refuses every call, so resolve async facts in the caller resolver.
-- `reg.run(name, input, caller, info?)` runs allow, then validation against `schema(def)`, then `around`. A mutating run that succeeds sends a change event when it finishes; an `around` that rolls back and still returns normally (a dry run, `{ committed: false }`) calls `info.skipChange()` so none goes out. Throwing or rejecting suppresses it too, but turns the call into an error. `reg.onChange(fn)` hears each change as `fn(change)`; `reg.onChangeFrom(fn)` also passes `{ caller }`, whose run made it. A change made outside a run (another process wrote the store, the app's own sync path) is announced with `reg.changed({ action, door }, { caller })` (the caller is required when the registry's caller type is concrete, since `onChangeFrom` and `hears` are promised one): listeners and the stream hear it like a run's, `door` defaults to `"outside"`, and without an `action` every stream subscriber gets a bare `{ changed: true }`. The core never awaits: a sync chain returns a value, an async one a promise.
+- `reg.run(name, input, caller, info?)` runs allow, then validation against `schema(def)`, then `around`. The registry runs in any process: a hand-written CLI that is already the app's interface can build the registry and call `reg.run` itself, with no server running. Bad input is a `400 invalid_input` whose message is one plain line (`text: Too small: expected string to have >=1 characters; tags[1]: ...`), with zod's issues beside it. A mutating run that succeeds sends a change event when it finishes; an `around` that rolls back and still returns normally (a dry run, `{ committed: false }`) calls `info.skipChange()` so none goes out. Throwing or rejecting suppresses it too, but turns the call into an error. `reg.onChange(fn)` hears each change as `fn(change)`; `reg.onChangeFrom(fn)` also passes `{ caller }`, whose run made it. A change made outside a run (another process wrote the store, the app's own sync path) is announced with `reg.changed({ action, door }, { caller })` (the caller is required when the registry's caller type is concrete, since `onChangeFrom` and `hears` are promised one): listeners and the stream hear it like a run's, `door` defaults to `"outside"`, and without an `action` every stream subscriber gets a bare `{ changed: true }`. The core never awaits: a sync chain returns a value, an async one a promise.
 - `reg.door({ name, list, describe, render, draft })` makes a door an app can use itself: `catalog(caller)` and `run(name, input, caller)`, which refuses what it does not list with `403 not_listed`. The HTTP and MCP doors that `doors()` and `mcp()` mount answer such a call exactly as they answer a name that does not exist (`404 unknown_action`, or the MCP tool error `unknown_action: no action named …`), so a caller cannot probe for hidden actions. `allow`'s own refusal still comes first and goes out as the app wrote it.
-- `ActionError(status, code, message, { issues, body, headers })` is the one error to throw. Doors render any thrown error by its `status`, `code`, `message` and `issues`.
-- `doors(reg, options)` takes the app's `name` and `version` (what MCP clients see; the version defaults to 1.0.0, so pass the app's own), `instructions` and `when`, and mounts everything behind the guard (foreign Host and Origin refused, JSON bodies only, bodies capped). `hosts` and `origins` widen it; a non-loopback host with no `caller` refuses to start unless `openWithoutSignIn: true`. `caller(req, door)` is the sign-in: it returns whoever is calling (any value, a promise is fine) or throws an `ActionError` to refuse, with `headers` for a challenge. `door` is `"http"`, `"mcp"`, `"stream"` or `"skill"`. What it returns is the `caller` that `allow` and `around` receive, and the second argument of `run` unless `around` builds another context.
+- `ActionError(status, code, message, { issues, body, headers })` is the one error to throw. Doors render any thrown error by its `status`, `code`, `message` and `issues`, so an app's own error class works as is once it has a numeric `status` and a string `code`. Anything else is a `500` that says nothing of the inside. An app whose code refuses with plain errors maps them in `around`:
+
+  ```js
+  around(def, input, caller, next) {
+    const refuse = (e) => { throw e instanceof ActionError ? e : new ActionError(400, "refused", e.message); };
+    try {
+      const out = next(input, caller);
+      return out instanceof Promise ? out.catch(refuse) : out;
+    } catch (e) {
+      refuse(e);
+    }
+  }
+  ```
+- `doors(reg, options)` takes the app's `name` and `version` (what MCP clients see; the version defaults to 1.0.0, so pass the app's own), `instructions` and `when`, and mounts everything behind the guard (foreign Host and Origin refused, JSON bodies only, bodies capped). `hosts` and `origins` widen it; a non-loopback host with no `caller` refuses to start unless `openWithoutSignIn: true`. The address the server is bound to (`172.18.0.1:8098` for a server on a docker bridge, so a proxy in docker reaches it) passes as a Host once the app has a `caller` or `openWithoutSignIn`, since DNS rebinding cannot produce it; without either it stays refused, so a server on `0.0.0.0` with no sign-in keeps its public IP closed, and the refusal says so. `boundAddress: false` turns that off, `true` on. `quiet: true` hushes the startup line. `caller(req, door)` is the sign-in: it returns whoever is calling (any value, a promise is fine) or throws an `ActionError` to refuse, with `headers` for a challenge. `door` is `"http"`, `"mcp"`, `"stream"` or `"skill"`. What it returns is the `caller` that `allow` and `around` receive, and the second argument of `run` unless `around` builds another context.
 - `oneset/client` is the browser client from the package. Its `createClient({ url, fetch, EventSource, headers })` makes a client a module can be handed, so code that node tests import can use it with a test server and an EventSource stand-in, and a server can call another app with a key (`headers: { authorization: "Bearer …" }`, sent on actions and the catalog, not the stream); the page itself still loads `/actions.js`. `onChange` listeners hear `{ action, door }` for a run of an action this caller may run, `{ changed: true }` for a run of one it may not (a read-only page still learns that shared data changed), `{ connected: true }` once the stream is live and `{ reconnected: true }` after a drop. A listener that keeps fetched state refetches on any of them; one that waits for a particular action refetches on that action and on anything without an `action`.
-- `mcp(reg, options)` from `oneset/doors` is the MCP door alone, `(req, res, caller, body?)`, for apps that keep their own routes and resolve their caller themselves. It keeps the same Host and Origin guard and takes the same `hosts`, `origins` and `maxBody`, so an app behind a proxy passes its public host in `hosts`. The handler `mcp()` returns also has `.resolving(req, res, resolve, body?)`, which takes a function instead of a caller and calls it only once the request has passed the door's own checks, which is how `doors()` mounts it.
+- `openapi(door, caller, { title, version, url, signIn })` from `oneset/doors` builds the OpenAPI document from any door's catalog, for an app that serves it from its own route.
+- `mcp(reg, options)` from `oneset/doors` is the MCP door alone, `(req, res, caller, body?)`, for apps that keep their own routes and resolve their caller themselves. It keeps the same Host and Origin guard and takes the same `hosts`, `origins`, `boundAddress` and `maxBody`, so an app behind a proxy passes its public host in `hosts`. The handler `mcp()` returns also has `.resolving(req, res, resolve, body?)`, which takes a function instead of a caller and calls it only once the request has passed the door's own checks, which is how `doors()` mounts it.
 
 ## oneset, Agent-Native or Silkweave
 
 All three let you write an action once and reach it from more than one place. They differ in how much they bring.
 
 - **[Agent-Native](https://www.agent-native.com/)** (Builder.io) is a framework for building a whole app around an AI agent: an action there serves the UI, the agent inside the app, HTTP, MCP and the CLI. Pick it when you are starting an app whose own agent is the point and you want the framework to shape the rest of the app too.
-- **[Silkweave](https://www.silkweave.dev/)** is a TypeScript toolkit that exposes one set of actions as MCP servers (stdio and HTTP), a REST API with OpenAPI docs, tRPC and a CLI. Pick it when you need one of those oneset leaves out: stdio MCP, OpenAPI, tRPC or serverless deploys.
-- **oneset** is only the action layer, for a Node app that already has a `node:http` server and a page. It adds the page client and change stream, HTTP, MCP over streamable HTTP, a served CLI and skill, and a `/setup` page, with `zod` as its one peer dependency and no model or agent inside. Pick it when the app is yours already and you want its agent doors without adopting a framework.
+- **[Silkweave](https://www.silkweave.dev/)** is a TypeScript toolkit that exposes one set of actions as MCP servers (stdio and HTTP), a REST API with OpenAPI docs, tRPC and a CLI. Pick it when you need one of the two oneset leaves out: tRPC, or a serverless or edge deploy (oneset's doors are built on `node:http` requests and responses, not on fetch's).
+- **oneset** is only the action layer, for a Node app that already has a `node:http` server and a page. It adds the page client and change stream, HTTP with an OpenAPI document, MCP over streamable HTTP and stdio, a served CLI and skill, a `/setup` page, and another oneset app's actions read in without restating them, with `zod` as its one peer dependency and no model or agent inside. Pick it when the app is yours already and you want its agent doors without adopting a framework.
 
 ## Tests
 
@@ -168,7 +219,7 @@ pnpm test        # node:test, straight from the TypeScript source
 pnpm gate        # Biome check, typecheck, build, tests, pack check
 ```
 
-The suite covers the core against two fixtures (a notes app, and a multi-user workspace app on `node:sqlite` with spaces, transactions, nested calls and proposals), an app-written door, the guard with and without a caller, the MCP door through the official SDK client and side by side with the SDK's own server, raw malformed MCP requests, the change stream read with `fetch`, the served CLI as a child process, the browser client, long actions through the core door, HTTP, the SDK client, the CLI, the browser client and the change stream, type tests compiled against the packed tarball, and the notes example answering over HTTP, MCP, the CLI and the browser client in one run.
+The suite covers the core against two fixtures (a notes app, and a multi-user workspace app on `node:sqlite` with spaces, transactions, nested calls and proposals), an app-written door, the guard with and without a caller, the MCP door through the official SDK client and side by side with the SDK's own server, raw malformed MCP requests, the change stream read with `fetch`, the served CLI as a child process, the browser client, the OpenAPI document, MCP over stdio through the SDK client and fed raw lines, remote actions between two running apps, the bound-address guard on 127.0.0.2, long actions through the core door, HTTP, the SDK client, the CLI, the browser client and the change stream, type tests compiled against the packed tarball, and the notes example answering over HTTP, MCP, the CLI and the browser client in one run.
 
 ## Choices worth knowing
 
