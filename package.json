@@ -1,6 +1,6 @@
 {
   "name": "oneset",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Write an app's actions once; people use them through the page, agents through MCP or a CLI.",
   "license": "MIT",
   "author": "Michal Pšenčík",
