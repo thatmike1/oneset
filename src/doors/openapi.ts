@@ -1,7 +1,7 @@
 // the HTTP door as an OpenAPI 3.1 document: one POST path per action this caller may run, its
 // input as the request body's JSON Schema, and the { result }, { job } and { error } envelopes.
 // Built from the same catalog the CLI and the browser client read, so it never lists more
-import type { CatalogEntry, Door, JsonSchema } from "../core.ts";
+import type { CatalogEntry, Door } from "../core.ts";
 
 export interface OpenApiInfo {
   /** the app's name, the document's title */
@@ -48,13 +48,39 @@ const JOB = {
   required: ["id", "action", "state", "started"],
 };
 
-function bodySchema(entry: CatalogEntry): JsonSchema {
+/**
+ * an action's input schema as a component: without a `$schema` of OpenAPI's own dialect, and with
+ * its local references (`#`, `#/$defs/x`) rebased onto where it now sits, since inside the
+ * document `#` is the document's root, not the schema's
+ */
+function component(entry: CatalogEntry, at: string): unknown {
   const { $schema, ...rest } = entry.inputSchema;
-  return $schema === undefined || $schema === DIALECT ? rest : entry.inputSchema;
+  const schema = $schema === undefined || $schema === DIALECT ? rest : entry.inputSchema;
+  const rebase = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(rebase);
+    if (value === null || typeof value !== "object") return value;
+    const out: Record<string, unknown> = {};
+    for (const [key, inner] of Object.entries(value)) {
+      out[key] =
+        key === "$ref" && typeof inner === "string" && inner.startsWith("#")
+          ? `${at}${inner.slice(1)}`
+          : rebase(inner);
+    }
+    return out;
+  };
+  return rebase(schema);
 }
 
-function operation(entry: CatalogEntry): Record<string, unknown> {
-  const schema = bodySchema(entry);
+/** a component name OpenAPI accepts (letters, digits, `.`, `-`, `_`), unique among `taken` */
+function unique(base: string, taken: Set<string>): string {
+  const clean = base.replace(/[^A-Za-z0-9._-]/g, "_") || "action";
+  let name = clean;
+  for (let i = 2; taken.has(name); i++) name = `${clean}_${i}`;
+  taken.add(name);
+  return name;
+}
+
+function operation(entry: CatalogEntry, input: string): Record<string, unknown> {
   const op: Record<string, unknown> = {
     operationId: entry.tool,
     summary: entry.summary,
@@ -66,7 +92,10 @@ function operation(entry: CatalogEntry): Record<string, unknown> {
       "until its state is done or failed.";
   }
   // an empty body counts as {}, so the body is required only when the input has required fields
-  op.requestBody = { required: (schema.required?.length ?? 0) > 0, content: json(schema) };
+  op.requestBody = {
+    required: (entry.inputSchema.required?.length ?? 0) > 0,
+    content: json({ $ref: `#/components/schemas/${input}` }),
+  };
   op.responses = entry.long
     ? {
         "202": {
@@ -81,8 +110,9 @@ function operation(entry: CatalogEntry): Record<string, unknown> {
       }
     : {
         "200": {
-          description: entry.mutates ? "Done; the action's result" : "The action's result",
-          content: json({ type: "object", properties: { result: {} }, required: ["result"] }),
+          // an action that returns nothing answers {}, so result is not required
+          description: entry.mutates ? "Done; the action's result, if it returns one" : "The action's result",
+          content: json({ type: "object", properties: { result: {} } }),
         },
         default: { description: "Refused or failed", content: json({ $ref: "#/components/schemas/Error" }) },
       };
@@ -92,10 +122,12 @@ function operation(entry: CatalogEntry): Record<string, unknown> {
 /** the OpenAPI document of what this caller may run through this door */
 export function openapi(door: Door, caller: unknown, info: OpenApiInfo): Record<string, unknown> {
   const entries = door.catalog(caller);
+  // operation ids are the tool names; the catalog's own takes one no action has
+  const catalogId = unique("actions", new Set(entries.map((e) => e.tool)));
   const paths: Record<string, unknown> = {
     "/api/actions": {
       get: {
-        operationId: "actions",
+        operationId: catalogId,
         summary: "The actions this caller may run, with their input schemas",
         tags: ["catalog"],
         responses: {
@@ -111,11 +143,14 @@ export function openapi(door: Door, caller: unknown, info: OpenApiInfo): Record<
       },
     },
   };
-  for (const entry of entries) {
-    paths[`/api/actions/${encodeURIComponent(entry.name)}`] = { post: operation(entry) };
-  }
   const schemas: Record<string, unknown> = { Error: ERROR };
   if (entries.some((e) => e.long)) schemas.Job = JOB;
+  const names = new Set(Object.keys(schemas));
+  for (const entry of entries) {
+    const input = unique(`${entry.tool}_input`, names);
+    schemas[input] = component(entry, `#/components/schemas/${input}`);
+    paths[`/api/actions/${encodeURIComponent(entry.name)}`] = { post: operation(entry, input) };
+  }
   const doc: Record<string, unknown> = {
     openapi: "3.1.0",
     info: {

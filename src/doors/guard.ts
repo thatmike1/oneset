@@ -29,16 +29,59 @@ export function isLoopback(host: string): boolean {
 }
 
 /**
- * the Host values that name the address a request arrived on: `172.18.0.1:8098`, `[fd00::1]:80`
- * and the bare name on port 80. An IPv4 client on a dual-stack socket shows as ::ffff:a.b.c.d
+ * a host name in one spelling, as a browser would serialize it: IPv6 compressed and lowercase, an
+ * IPv4-mapped IPv6 address as its plain IPv4 (`[::ffff:7f00:2]` and `127.0.0.2` are one address).
+ * Null for anything that is not a bare name or a bracketed IPv6 literal
  */
-function ownHosts(req: IncomingMessage): string[] {
+function canonicalName(name: string): string | null {
+  if (!/^(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+)$/.test(name)) return null;
+  let canon: string;
+  try {
+    canon = new URL(`http://${name}/`).hostname;
+  } catch {
+    return null;
+  }
+  const mapped = /^\[::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})\]$/.exec(canon);
+  if (!mapped) return canon;
+  const hi = Number.parseInt(mapped[1] ?? "0", 16);
+  const lo = Number.parseInt(mapped[2] ?? "0", 16);
+  return `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+}
+
+/** a Host header as name and port (undefined when it names none) */
+function parseHost(host: string): { name: string; port: number | undefined } | null {
+  const m = /^(\[[^\]]*\]|[^:]*)(?::(\d{1,5}))?$/.exec(host);
+  if (!m) return null;
+  const name = canonicalName(m[1] ?? "");
+  return name === null ? null : { name, port: m[2] === undefined ? undefined : Number(m[2]) };
+}
+
+/** the address and port a request arrived on, the name in canonical spelling */
+function ownAddress(req: IncomingMessage): { name: string; port: number } | null {
   const address = req.socket.localAddress;
   const port = req.socket.localPort;
-  if (!address || port === undefined) return [];
-  const ip = /^::ffff:\d+\.\d+\.\d+\.\d+$/i.test(address) ? address.slice(7) : address;
-  const name = (ip.includes(":") ? `[${ip}]` : ip).toLowerCase();
-  return port === 80 ? [`${name}:80`, name] : [`${name}:${port}`];
+  if (!address || port === undefined) return null;
+  const name = canonicalName(address.includes(":") ? `[${address}]` : address);
+  return name === null ? null : { name, port };
+}
+
+/**
+ * whether a Host names the address the request arrived on. A Host with no port names the scheme's
+ * default, so it matches a server on 80 or 443
+ */
+function isOwnHost(host: string, req: IncomingMessage): boolean {
+  const own = ownAddress(req);
+  const asked = parseHost(host);
+  if (!own || !asked || asked.name !== own.name) return false;
+  return asked.port === undefined ? own.port === 80 || own.port === 443 : asked.port === own.port;
+}
+
+/** whether a serialized Origin is a page on the address the request arrived on, its port included */
+function isOwnOrigin(url: URL, req: IncomingMessage): boolean {
+  const own = ownAddress(req);
+  if (!own || canonicalName(url.hostname) !== own.name) return false;
+  const port = url.port ? Number(url.port) : url.protocol === "https:" ? 443 : 80;
+  return port === own.port;
 }
 
 export interface Guard {
@@ -76,7 +119,7 @@ export function createGuard(options: GuardOptions = {}): Guard {
     const port = req.socket.localPort;
     const host = req.headers.host ?? "";
     if (!hostAllowed(host, port)) {
-      const own = ownHosts(req).includes(host.toLowerCase());
+      const own = isOwnHost(host, req);
       if (!(own && options.boundAddress)) {
         const why = own
           ? ": it is this server's own address, which is accepted only with a `caller` or `openWithoutSignIn`, or when listed in `hosts`"
@@ -93,18 +136,22 @@ export function createGuard(options: GuardOptions = {}): Guard {
     const o = origin.toLowerCase();
     if (extraOrigins.has(o)) return;
     let originHost: string | null = null;
+    let originUrl: URL | null = null;
     try {
       const url = new URL(o);
       const web = url.protocol === "http:" || url.protocol === "https:";
       // only a serialized origin, scheme, host and an optional port, as a browser sends it: a URL
       // with credentials, a path, a query or a non-canonical host is not one, though its host may match
       const defaultPort = url.protocol === "http:" ? "80" : "443";
-      if (web && (o === url.origin || o === `${url.origin}:${defaultPort}`)) originHost = url.host;
+      if (web && (o === url.origin || o === `${url.origin}:${defaultPort}`)) {
+        originHost = url.host;
+        originUrl = url;
+      }
     } catch {}
     // URL drops a default port, so compare against the bare name for :80 and :443 too
     if (originHost && (hostAllowed(originHost, port) || extraHosts.has(originHost))) return;
     // a page served from the bound address itself, when that address is accepted as a host
-    if (originHost && options.boundAddress && ownHosts(req).includes(originHost)) return;
+    if (originUrl && options.boundAddress && isOwnOrigin(originUrl, req)) return;
     throw new ActionError(403, "foreign_origin", `requests from ${origin} are refused here`);
   }
 

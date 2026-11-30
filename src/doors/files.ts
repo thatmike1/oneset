@@ -134,8 +134,9 @@ const escapeHtml = (s: string) =>
     (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] ?? c,
   );
 
-/** the setup page's one script, the copy buttons */
-const SETUP_SCRIPT = `  for (const button of document.querySelectorAll("button")) {
+/** the setup page's one script, the copy buttons: the whole text of its element, which the hash covers */
+const SETUP_SCRIPT = `
+  for (const button of document.querySelectorAll("button")) {
     button.addEventListener("click", async () => {
       await navigator.clipboard.writeText(button.previousElementSibling.textContent);
       button.textContent = "Copied";
@@ -198,8 +199,7 @@ export function setupPage(app: AppInfo): string {
     lines.openapi,
     "The HTTP API as an OpenAPI 3.1 document, for tools and clients that read one.",
   )}
-<script>
-${SETUP_SCRIPT}</script>
+<script>${SETUP_SCRIPT}</script>
 </body>
 </html>
 `;

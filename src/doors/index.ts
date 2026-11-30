@@ -83,7 +83,11 @@ export type ResolveCaller<Caller> = (req: IncomingMessage, door: DoorKind) => Ca
 export type DoorsOptions<Def = AnyAction, Caller = any> = BaseOptions<Def, Caller> &
   (undefined extends Caller ? { caller?: ResolveCaller<Caller> } : { caller: ResolveCaller<Caller> });
 
-export type Handler = ((req: IncomingMessage, res: ServerResponse) => Promise<boolean>) & {
+/** a mount: answers the request and returns true, or returns false for the app's own paths */
+export type Handler = (req: IncomingMessage, res: ServerResponse) => Promise<boolean>;
+
+/** what `doors()` returns: the mount, and the paths it answers */
+export type DoorsHandler = Handler & {
   /** every path the mount answers, base included, so an app can check them against its own routes */
   readonly paths: readonly string[];
 };
@@ -97,7 +101,7 @@ type RouteKind = "catalog" | "openapi" | "run" | "mcp" | "stream" | "cli" | "ski
 export function doors<R extends Registry<any, any, any, any, any>>(
   reg: R,
   options: DoorsOptions<DefOf<R>, CallerOf<R>>,
-): Handler {
+): DoorsHandler {
   const opts = options as BaseOptions<AnyAction, unknown> & { caller?: ResolveCaller<unknown> };
   if (!opts || typeof opts.name !== "string") throw new Error("oneset: doors() needs the app's name");
   const slug = slugOf(opts.name);

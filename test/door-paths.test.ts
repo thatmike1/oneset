@@ -2,7 +2,7 @@
 // so once at startup, so an app with its own router is not surprised by /setup answering
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { doors } from "../src/doors/index.ts";
+import { doors, type Handler } from "../src/doors/index.ts";
 import { notesRegistry } from "./fixtures/notes.ts";
 import { raw, serve } from "./helpers.ts";
 
@@ -88,3 +88,6 @@ describe("the paths the mount claims", () => {
     }
   });
 });
+
+// compile-time only: an app's own mount still fits Handler, which has no paths to provide
+export const ownMount: Handler = async () => false;

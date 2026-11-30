@@ -151,6 +151,24 @@ describe("the kit's own errors", () => {
         assert.doesNotMatch(err.message, /\n|✖/);
       },
     );
+    const custom = createRegistry([
+      defineAction({
+        name: "x.set",
+        area: "x",
+        summary: "Set x",
+        mutates: true,
+        input: z.object({ x: z.string().refine(() => false, "first line\nsecond line") }),
+        run: () => null,
+      }),
+    ]);
+    rejects(
+      () => custom.run("x.set", { x: "a" }, undefined),
+      (err) => {
+        // a message written across lines stays one line; the issue keeps it as written
+        assert.equal(err.message, "x: first line second line");
+        assert.equal((err.issues as { message: string }[])[0]?.message, "first line\nsecond line");
+      },
+    );
   });
 
   test("the error hook replaces both, here with a one-line bad_input and no issues", () => {

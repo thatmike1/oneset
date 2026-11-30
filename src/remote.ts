@@ -25,6 +25,12 @@ export interface RemoteOptions {
   area?: string | ((entry: CatalogEntry) => string);
   /** default globalThis.fetch */
   fetch?: typeof globalThis.fetch;
+  /**
+   * how long one request may take (default 60 s, above the far side's longest job.get wait), and
+   * how long a run may wait for a long action's job in all (default 30 minutes). Past either the
+   * run fails with 504 `remote_timeout`; a job left running there goes on
+   */
+  timeouts?: { requestMs?: number; jobMs?: number };
 }
 
 /** a remote action: its definition, plus where it came from */
@@ -33,6 +39,13 @@ export type RemoteAction = ActionDef<string, z.ZodObject, Promise<unknown>, unkn
 };
 
 const trimSlash = (url: string) => url.replace(/\/+$/, "");
+
+/** what a failed fetch says went wrong: the socket's code, a redirect refused, or the message */
+const causeOf = (err: unknown): string => {
+  const cause = (err as { cause?: { code?: string; message?: string } }).cause;
+  return cause?.code ?? cause?.message ?? (err as Error).message;
+};
+const timedOut = (err: unknown) => (err as { name?: string }).name === "TimeoutError";
 
 /** the far side's error, as it sent it: its status, code, message and issues */
 async function failure(res: Response, url: string): Promise<ActionError> {
@@ -59,26 +72,40 @@ export async function remoteActions(options: RemoteOptions): Promise<RemoteActio
   const doFetch = options.fetch ?? ((...args: Parameters<typeof fetch>) => globalThis.fetch(...args));
   const headersFor = (ctx: unknown): Record<string, string> =>
     typeof options.headers === "function" ? options.headers(ctx) : (options.headers ?? {});
+  const requestMs = options.timeouts?.requestMs ?? 60_000;
+  const jobMs = options.timeouts?.jobMs ?? 30 * 60_000;
+  const timeout = (what: string) =>
+    new ActionError(504, "remote_timeout", `${root} took longer than ${what} to answer`);
 
   async function post(path: string, body: unknown, ctx: unknown): Promise<Response> {
+    // outside the fetch's own handling: a headers function that refuses the caller keeps its error
+    const headers = { ...headersFor(ctx), "content-type": "application/json" };
     try {
       return await doFetch(`${root}${path}`, {
         method: "POST",
-        headers: { ...headersFor(ctx), "content-type": "application/json" },
+        headers,
         body: JSON.stringify(body),
+        // the headers may carry a key, so they never follow a redirect somewhere else
+        redirect: "error",
+        signal: AbortSignal.timeout(requestMs),
       });
     } catch (err) {
-      const cause = (err as { cause?: { code?: string } }).cause?.code ?? (err as Error).message;
-      throw new ActionError(502, "remote_unreachable", `cannot reach ${root}: ${cause}`);
+      if (timedOut(err)) throw timeout(`${requestMs} ms`);
+      throw new ActionError(502, "remote_unreachable", `cannot reach ${root}: ${causeOf(err)}`);
     }
   }
 
   let res: Response;
   try {
-    res = await doFetch(`${root}/api/actions`, { headers: headersFor(undefined) });
+    res = await doFetch(`${root}/api/actions`, {
+      headers: headersFor(undefined),
+      redirect: "error",
+      signal: AbortSignal.timeout(requestMs),
+    });
   } catch (err) {
-    const cause = (err as { cause?: { code?: string } }).cause?.code ?? (err as Error).message;
-    throw new Error(`oneset: cannot read the actions at ${root}: ${cause}`);
+    throw new Error(
+      `oneset: cannot read the actions at ${root}: ${timedOut(err) ? "timed out" : causeOf(err)}`,
+    );
   }
   if (!res.ok) {
     const err = await failure(res, root);
@@ -94,8 +121,13 @@ export async function remoteActions(options: RemoteOptions): Promise<RemoteActio
     const missing = [...only].filter((name) => !listed.has(name));
     if (missing.length) throw new Error(`oneset: ${root} lists no action ${missing.join(", ")}`);
   }
-  // the far side's job reader is how a long run is waited for here, never an action of its own
-  const entries = catalog.actions.filter((a) => a.name !== JOB_ACTION && (!only || only.has(a.name)));
+  // the kit's job reader there is how a long run is waited for here, never an action of its own. It
+  // exists only beside a long action, where an app may not name its own job.get, so without a long
+  // action a job.get in the catalog is the app's and is taken like any other
+  const kitJobs = catalog.actions.some((a) => a.long);
+  const entries = catalog.actions.filter(
+    (a) => !(kitJobs && a.name === JOB_ACTION) && (!only || only.has(a.name)),
+  );
 
   return entries.map((entry) => {
     const path = `/api/actions/${encodeURIComponent(entry.name)}`;
@@ -104,9 +136,13 @@ export async function remoteActions(options: RemoteOptions): Promise<RemoteActio
       if (!answer.ok) throw await failure(answer, root);
       const data = (await answer.json()) as { result?: unknown; job?: { id: string } };
       if (!data.job) return data.result;
-      // a long action there: read its job until it is done, as the CLI does
+      // a long action there: read its job until it is done, as the CLI does, up to the job deadline
+      const deadline = Date.now() + jobMs;
       for (;;) {
-        const read = await post(`/api/actions/${JOB_ACTION}`, { id: data.job.id }, ctx);
+        const left = deadline - Date.now();
+        if (left <= 0) throw timeout(`${jobMs} ms for job ${data.job.id}`);
+        const wait = Math.max(0, Math.min(30, Math.floor(left / 1000)));
+        const read = await post(`/api/actions/${JOB_ACTION}`, { id: data.job.id, wait }, ctx);
         if (!read.ok) throw await failure(read, root);
         const job = (
           (await read.json()) as {

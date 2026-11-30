@@ -348,7 +348,9 @@ export function plainIssues(error: z.ZodError): string {
       const at = issue.path
         .map((key, i) => (typeof key === "number" ? `[${key}]` : `${i > 0 ? "." : ""}${String(key)}`))
         .join("");
-      return at ? `${at}: ${issue.message}` : issue.message;
+      // a custom message may span lines; the display line stays one line, the issues keep it whole
+      const message = issue.message.replace(/\s*[\r\n]+\s*/g, " ");
+      return at ? `${at}: ${message}` : message;
     })
     .join("; ");
 }

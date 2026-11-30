@@ -227,3 +227,134 @@ describe("remoteActions details", () => {
     }
   });
 });
+
+describe("remoteActions limits", () => {
+  test("a job that never finishes there fails here at the job deadline with 504 remote_timeout", async () => {
+    const far = await serve(
+      doors(
+        createRegistry([
+          defineAction({
+            name: "look.roll",
+            area: "looks",
+            summary: "Never finishes",
+            mutates: true,
+            long: true,
+            input: z.object({}),
+            run: () => new Promise(() => {}),
+          }),
+        ]),
+        { name: "looks", quiet: true },
+      ),
+    );
+    try {
+      const reg = createRegistry(await remoteActions({ url: far.url, timeouts: { jobMs: 1500 } }));
+      const started = Date.now();
+      await assert.rejects(
+        () => Promise.resolve(reg.run("look.roll", {}, undefined)),
+        (err: unknown) => err instanceof ActionError && err.status === 504 && err.code === "remote_timeout",
+      );
+      assert.ok(Date.now() - started < 5000);
+    } finally {
+      await far.close();
+    }
+  });
+
+  test("a request that hangs fails at the request deadline", async () => {
+    let hang = false;
+    const far = await serve(async (req, res) => {
+      if (hang) return true;
+      const handle = doors(notesRegistry(), { name: "notes", quiet: true });
+      return handle(req, res);
+    });
+    try {
+      const reg = createRegistry(await remoteActions({ url: far.url, timeouts: { requestMs: 300 } }));
+      hang = true;
+      await assert.rejects(
+        () => Promise.resolve(reg.run("note.list", {}, undefined)),
+        (err: unknown) => err instanceof ActionError && err.status === 504 && err.code === "remote_timeout",
+      );
+    } finally {
+      await far.close();
+    }
+  });
+
+  test("a redirect is refused, so a key in the headers never follows it", async () => {
+    let redirect = false;
+    const seenElsewhere: (string | undefined)[] = [];
+    const elsewhere = await serve(async (req, res) => {
+      seenElsewhere.push(req.headers.authorization);
+      res.writeHead(200, { "content-type": "application/json" }).end('{"result":1}');
+      return true;
+    });
+    const handle = doors(notesRegistry(), { name: "notes", quiet: true });
+    const far = await serve(async (req, res) => {
+      if (!redirect) return handle(req, res);
+      res.writeHead(307, { location: `${elsewhere.url}/api/actions/note.list` }).end();
+      return true;
+    });
+    try {
+      const reg = createRegistry(
+        await remoteActions({ url: far.url, headers: { authorization: "Bearer k" } }),
+      );
+      redirect = true;
+      await assert.rejects(
+        () => Promise.resolve(reg.run("note.list", {}, undefined)),
+        (err: unknown) => err instanceof ActionError && err.status === 502 && /redirect/.test(err.message),
+      );
+      assert.deepEqual(seenElsewhere, []);
+    } finally {
+      await far.close();
+      await elsewhere.close();
+    }
+  });
+
+  test("an app's own job.get is taken; the kit's job reader is not", async () => {
+    const far = await serve(
+      doors(
+        createRegistry([
+          defineAction({
+            name: "job.get",
+            area: "jobs",
+            summary: "The app's own job reader",
+            mutates: false,
+            input: z.object({ id: z.string() }),
+            run: ({ id }) => ({ id, mine: true }),
+          }),
+        ]),
+        { name: "jobs", quiet: true },
+      ),
+    );
+    try {
+      const defs = await remoteActions({ url: far.url, only: ["job.get"] });
+      assert.deepEqual(
+        defs.map((d) => d.name),
+        ["job.get"],
+      );
+      assert.deepEqual(await createRegistry(defs).run("job.get", { id: "x" }, undefined), {
+        id: "x",
+        mine: true,
+      });
+    } finally {
+      await far.close();
+    }
+  });
+
+  test("a headers function that refuses the caller keeps its own error", async () => {
+    const far = await serve(doors(notesRegistry(), { name: "notes", quiet: true }));
+    try {
+      const defs = await remoteActions({
+        url: far.url,
+        headers: (ctx) => {
+          if (ctx === "stranger") throw new ActionError(401, "sign_in", "who are you");
+          return {};
+        },
+      });
+      await assert.rejects(
+        () => Promise.resolve(createRegistry(defs).run("note.list", {}, "stranger")),
+        (err: unknown) => err instanceof ActionError && err.status === 401 && err.code === "sign_in",
+      );
+    } finally {
+      await far.close();
+    }
+  });
+});

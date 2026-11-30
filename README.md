@@ -108,7 +108,7 @@ From a checkout of this repo, the same example runs with `pnpm install && pnpm b
 | Path | What |
 | --- | --- |
 | `GET /api/actions` | the catalog: `{ app, actions: [{ name, tool, area, summary, mutates, long?, inputSchema }] }` |
-| `GET /api/openapi.json` | the same catalog as an OpenAPI 3.1 document: a `POST` per action with its input schema as the body, the `{ result }`, `{ job }` and `{ error }` envelopes, a bearer key when the app signs callers in |
+| `GET /api/openapi.json` | the same catalog as an OpenAPI 3.1 document: a `POST` per action, operation id the tool name, its input schema in `components.schemas` as the body, the `{ result }`, `{ job }` and `{ error }` envelopes, a bearer key when the app signs callers in |
 | `POST /api/actions/<name>` | a run: `{ result }`, or `{ error: { code, message, issues? } }` with the error's status; a long action answers 202 `{ job }` |
 | `POST /mcp` | the MCP door (stateless streamable HTTP, hand-written; the SDK is a dev dependency only) |
 | `GET /cli/<name>.mjs` | a zero-dependency CLI with the app's name and address filled in |
@@ -117,7 +117,7 @@ From a checkout of this repo, the same example runs with `pnpm install && pnpm b
 | `GET /api/actions/stream` | a server-sent `change` event to every subscriber after every successful outermost mutating run (a long one's when its job finishes): `{ action, door }` if the subscriber's caller may run that action, a bare `{ changed: true }` if not, `job` only for the job's owner |
 | `GET /setup` | the MCP, CLI and skill lines to paste once |
 
-A `base` option moves them all under a prefix, and `handle.paths` lists them, base included.
+A `base` option moves them all under a prefix, and `handle.paths` lists them, base included (`doors()` returns a `DoorsHandler`, a `Handler` with `paths`).
 
 In Express or another framework built on `node:http`, call it as middleware before any body parser: `app.use(async (req, res, next) => { if (!(await handle(req, res))) next(); })`.
 
@@ -155,7 +155,7 @@ import { reg } from "./actions.mjs";
 stdio(reg, { name: "notes", instructions: "...", caller: "me" });
 ```
 
-It takes the HTTP MCP door's `list`, `describe`, `render`, `draft` and `version`, plus `input` and `output` streams (default `process.stdin` and `process.stdout`). A registry with a typed caller must pass one. Requests answer as they finish, a request the client cancels gets no answer, and `closed` settles when the input ends. stdout carries the protocol, so the app logs to stderr. The registry is the app's own module, so this process works on the same store as the server, and its writes are changes the server does not hear unless the app announces them with `reg.changed`.
+It takes the HTTP MCP door's `list`, `describe`, `render`, `draft` and `version`, plus `input` and `output` streams (default `process.stdin` and `process.stdout`). A registry with a typed caller must pass one. Requests answer as they finish and a request the client cancels gets no answer. When the input ends, what is running still answers and then `closed` settles; `close()` stops at once (nothing more starts or answers), and so does a broken pipe on either stream. stdout carries the protocol, so the app logs to stderr. The registry is the app's own module, so this process works on the same store as the server, and its writes are changes the server does not hear unless the app announces them with `reg.changed`.
 
 ## Another app's actions
 
@@ -174,7 +174,7 @@ const shopping = await remoteActions({
 const reg = createRegistry([...myActions, ...shopping]);
 ```
 
-Each definition keeps the far side's summary, area, `mutates` and `long`, shows its JSON Schema as it is (`inputSchema` on the definition) and runs as one `POST` there; the far side validates, and its errors come back with their own status, code, message and issues. A long action there is long here too: its job here waits on the far side's job. `headers` may be a function of the run's context, for a key per caller. An app that is down makes `remoteActions` throw at start and a later run answer `502 remote_unreachable`.
+Each definition keeps the far side's summary, area, `mutates` and `long`, shows its JSON Schema as it is (`inputSchema` on the definition) and runs as one `POST` there; the far side validates, and its errors come back with their own status, code, message and issues. A long action there is long here too: its job here waits on the far side's job. `headers` may be a function of the run's context, for a key per caller; what it throws (a refused caller) comes through as it is. Redirects are refused, so a key in the headers never follows one elsewhere. An app that is down makes `remoteActions` throw at start and a later run answer `502 remote_unreachable`; a request slower than `timeouts.requestMs` (default 60 s), or a long job there still running after `timeouts.jobMs` (default 30 minutes), answers `504 remote_timeout`. An app's own action named `job.get` is taken like any other; the kit's job reader beside a long action is not.
 
 `inputSchema` works for any action whose schema comes from somewhere else: the doors show it instead of one made from `input`, which still validates (`z.looseObject({})` lets everything through to a far side that checks it).
 

@@ -208,3 +208,79 @@ export function typedCallers() {
   stdio(typed, { name: "notes", caller: "ada" });
   stdio(notesRegistry(), { name: "notes" });
 }
+
+describe("stdio shutdown", () => {
+  /** a registry whose one tool runs the test's hook */
+  function hooked(hook: () => unknown) {
+    return createRegistry([
+      defineAction({
+        name: "hook.run",
+        area: "hook",
+        summary: "Runs the test's hook",
+        mutates: false,
+        input: z.object({}),
+        run: () => hook(),
+      }),
+    ]) as Registry;
+  }
+  const call = (id: number) =>
+    `${JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "hook_run", arguments: {} } })}\n`;
+
+  test("after close() nothing more starts, even a request already read in the same chunk", async () => {
+    let runs = 0;
+    let server: ReturnType<typeof stdio> | undefined;
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const written: string[] = [];
+    output.on("data", (d: Buffer) => written.push(d.toString()));
+    server = stdio(
+      hooked(() => {
+        runs++;
+        server?.close();
+        return "ran";
+      }),
+      { name: "hook", input, output },
+    );
+    input.write(call(1) + call(2));
+    await server.closed;
+    assert.equal(runs, 1);
+    assert.deepEqual(written, []);
+  });
+
+  test("close() settles closed at once, without waiting for a handler that never finishes", async () => {
+    const input = new PassThrough();
+    const server = stdio(
+      hooked(() => new Promise(() => {})),
+      { name: "hook", input, output: new PassThrough() },
+    );
+    input.write(call(1));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    server.close();
+    const settled = await Promise.race([
+      server.closed.then(() => true),
+      new Promise((r) => setTimeout(() => r(false), 500)),
+    ]);
+    assert.equal(settled, true);
+  });
+
+  test("a broken output pipe ends the transport instead of the process", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const logged: unknown[] = [];
+    const before = console.error;
+    console.error = (...args: unknown[]) => void logged.push(args[0]);
+    try {
+      const server = stdio(
+        hooked(() => "ran"),
+        { name: "hook", input, output },
+      );
+      output.destroy(Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+      await server.closed;
+      input.write(call(1));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    } finally {
+      console.error = before;
+    }
+    assert.match(String(logged[0]), /stdio MCP transport broke/);
+  });
+});

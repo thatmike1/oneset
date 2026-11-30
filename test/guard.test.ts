@@ -355,6 +355,37 @@ describe("the server's own bound address", () => {
     }
   });
 
+  test("the same address in another spelling is the same address; anything that is not a host is not", async () => {
+    const app = await serve(doors(notesRegistry(), { name: "notes", caller: () => ({}) }), "::");
+    try {
+      // IPv4-mapped IPv6 in hex, as a client connecting over IPv6 may write it
+      assert.equal((await ask(app.port, `[::ffff:7f00:2]:${app.port}`)).status, 200);
+      assert.equal((await ask(app.port, `[::FFFF:127.0.0.2]:${app.port}`)).status, 200);
+      for (const host of [
+        `evil.example@${BOUND}:${app.port}`,
+        `${BOUND}:${app.port}/x`,
+        `${BOUND} :${app.port}`,
+      ]) {
+        assert.equal((await ask(app.port, host)).status, 403, host);
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
+  test("a page's Origin counts its scheme's default port, which must be the server's", async () => {
+    const app = await serve(doors(notesRegistry(), { name: "notes", caller: () => ({}) }), BOUND);
+    try {
+      const own = `${BOUND}:${app.port}`;
+      assert.equal((await ask(app.port, own, { origin: `https://${own}` })).status, 200);
+      // no port in the Origin means 80 or 443, and this server is on neither
+      assert.equal((await ask(app.port, own, { origin: `http://${BOUND}` })).status, 403);
+      assert.equal((await ask(app.port, own, { origin: `https://${BOUND}` })).status, 403);
+    } finally {
+      await app.close();
+    }
+  });
+
   test("boundAddress: false keeps it closed even with a caller", async () => {
     const app = await serve(
       doors(notesRegistry(), { name: "notes", caller: () => ({}), boundAddress: false }),

@@ -24,9 +24,12 @@ export type StdioOptions<Def = AnyAction, Caller = any> = BaseStdioOptions<Def> 
   (undefined extends Caller ? { caller?: Caller } : { caller: Caller });
 
 export interface StdioServer {
-  /** settles once the input has ended and every request still running has been answered */
+  /**
+   * settles when the transport ends: once the input has ended and every request still running has
+   * been answered, at once on close(), or when the input or output stream fails
+   */
   readonly closed: Promise<void>;
-  /** stops reading, and stops waiting on running requests without answering them */
+  /** stops reading, starts nothing more, and stops waiting on running requests without answering them */
   close(): void;
 }
 
@@ -61,8 +64,10 @@ export function stdio<R extends Registry<any, any, any, any, any>>(
     ...(instructions !== undefined ? { instructions } : {}),
   });
 
+  // ended: no new request starts and nothing more is written
+  let ended = false;
   const send = (message: unknown) => {
-    if (!output.writableEnded) output.write(`${JSON.stringify(message)}\n`);
+    if (!ended && !output.writableEnded && !output.destroyed) output.write(`${JSON.stringify(message)}\n`);
   };
   const fail = (id: string | number | null, code: number, message: string) =>
     send({ jsonrpc: "2.0", id, error: { code, message } });
@@ -90,7 +95,7 @@ export function stdio<R extends Registry<any, any, any, any, any>>(
   }
 
   function line(text: string): void {
-    if (text.trim() === "") return;
+    if (ended || text.trim() === "") return;
     let msg: unknown;
     try {
       msg = JSON.parse(text);
@@ -121,18 +126,30 @@ export function stdio<R extends Registry<any, any, any, any, any>>(
     void work.finally(() => pending.delete(work));
   }
 
+  let settle = () => {};
+  const closed = new Promise<void>((resolve) => {
+    settle = resolve;
+  });
   const reader = createInterface({ input, crlfDelay: Number.POSITIVE_INFINITY });
   reader.on("line", line);
-  const closed = new Promise<void>((resolve) => {
-    reader.once("close", () => {
-      void Promise.allSettled([...pending]).then(() => resolve());
-    });
+  /** the transport is over: nothing new starts, waiting requests stop, closed settles now */
+  function end(): void {
+    if (ended) return;
+    ended = true;
+    for (const controller of running.values()) controller.abort();
+    reader.close();
+    settle();
+  }
+  // the input ending is the client leaving: what is running still gets its answer, then closed settles
+  reader.once("close", () => {
+    if (!ended) void Promise.allSettled([...pending]).then(end);
   });
-  return {
-    closed,
-    close() {
-      for (const controller of running.values()) controller.abort();
-      reader.close();
-    },
+  // a broken pipe on either side ends the transport instead of an unhandled error ending the process
+  const broken = (err: unknown) => {
+    if (!ended) console.error("oneset: the stdio MCP transport broke, so it stops", err);
+    end();
   };
+  output.on("error", broken);
+  input.on("error", broken);
+  return { closed, close: end };
 }

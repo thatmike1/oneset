@@ -44,7 +44,14 @@ describe("GET /api/openapi.json", () => {
     ]);
     // no sign-in, no security scheme
     assert.equal(doc.security, undefined);
-    assert.deepEqual(Object.keys(doc.components.schemas), ["Error"]);
+    assert.deepEqual(Object.keys(doc.components.schemas), [
+      "Error",
+      "note_add_input",
+      "note_list_input",
+      "note_add_later_input",
+      "note_count_input",
+      "note_fail_later_input",
+    ]);
   });
 
   test("an action is a POST with its input schema as the body, in OpenAPI's own dialect", async () => {
@@ -55,18 +62,19 @@ describe("GET /api/openapi.json", () => {
     assert.deepEqual(add.tags, ["notes"]);
     assert.deepEqual(add.requestBody, {
       required: true,
-      content: {
-        "application/json": {
-          schema: {
-            type: "object",
-            properties: { text: { type: "string", minLength: 1 } },
-            required: ["text"],
-          },
-        },
-      },
+      content: { "application/json": { schema: { $ref: "#/components/schemas/note_add_input" } } },
+    });
+    assert.deepEqual(doc.components.schemas.note_add_input, {
+      type: "object",
+      properties: { text: { type: "string", minLength: 1 } },
+      required: ["text"],
     });
     assert.deepEqual(Object.keys(add.responses), ["200", "default"]);
-    assert.deepEqual(add.responses["200"].content["application/json"].schema.required, ["result"]);
+    // an action that returns nothing answers {}, so the envelope's result is optional
+    assert.deepEqual(add.responses["200"].content["application/json"].schema, {
+      type: "object",
+      properties: { result: {} },
+    });
     assert.deepEqual(add.responses.default.content["application/json"].schema, {
       $ref: "#/components/schemas/Error",
     });
@@ -164,7 +172,12 @@ describe("the document follows the caller and the app", () => {
     assert.deepEqual(roll.responses["202"].content["application/json"].schema.properties.job, {
       $ref: "#/components/schemas/Job",
     });
-    assert.deepEqual(Object.keys(ada.components.schemas), ["Error", "Job"]);
+    assert.deepEqual(Object.keys(ada.components.schemas), [
+      "Error",
+      "Job",
+      "look_roll_input",
+      "job_get_input",
+    ]);
     const admin = (
       await raw(app.port, { path: "/kit/api/openapi.json", headers: { authorization: "Bearer admin" } })
     ).json();
@@ -176,16 +189,59 @@ describe("the document follows the caller and the app", () => {
     const doc = openapi(door, { user: "ada", admin: true }, { title: "looks" });
     assert.equal(doc.servers, undefined);
     assert.deepEqual((doc.info as Record<string, unknown>).version, "1.0.0");
-    const read = (
-      doc.paths as Record<
-        string,
-        { post: { requestBody: { content: Record<string, { schema: Record<string, unknown> }> } } }
-      >
-    )["/api/actions/secret.read"];
+    const schemas = (doc.components as { schemas: Record<string, Record<string, unknown>> }).schemas;
     // a schema in another dialect keeps its $schema, so a reader knows which one it is
-    assert.equal(
-      read?.post.requestBody.content["application/json"]?.schema.$schema,
-      "http://json-schema.org/draft-07/schema#",
-    );
+    assert.equal(schemas.secret_read_input?.$schema, "http://json-schema.org/draft-07/schema#");
+  });
+});
+
+describe("the document stays valid for awkward inputs", () => {
+  const Tree: z.ZodType<{ name: string; children: unknown[] }> = z.lazy(() =>
+    z.object({ name: z.string(), children: z.array(Tree) }),
+  );
+  const reg = createRegistry([
+    defineAction({
+      name: "tree.add",
+      area: "trees",
+      summary: "Add a tree",
+      mutates: true,
+      input: z.object({ tree: Tree }),
+      run: () => undefined,
+    }),
+    defineAction({
+      name: "actions",
+      area: "odd",
+      summary: "An action whose tool name is the catalog's natural id",
+      mutates: false,
+      input: z.object({}),
+      run: () => 1,
+    }),
+  ]);
+  const doc = openapi(reg.door({ name: "http" }), undefined, { title: "trees" }) as {
+    paths: Record<string, { get?: { operationId: string }; post?: { operationId: string } }>;
+    components: { schemas: Record<string, unknown> };
+  };
+
+  test("a recursive input's local references point where the schema now sits", () => {
+    const text = JSON.stringify(doc.components.schemas.tree_add_input);
+    const refs = [...text.matchAll(/"\$ref":"([^"]+)"/g)].map((m) => m[1] ?? "");
+    assert.ok(refs.length > 0, text);
+    for (const ref of refs) assert.match(ref, /^#\/components\/schemas\/tree_add_input(\/|$)/);
+    // and each one resolves inside the document
+    for (const ref of refs) {
+      let at: unknown = doc;
+      for (const part of ref.slice(2).split("/"))
+        at = (at as Record<string, unknown>)[part.replaceAll("~1", "/").replaceAll("~0", "~")];
+      assert.ok(at && typeof at === "object", ref);
+    }
+  });
+
+  test("operation ids are unique even when an action is named like the catalog", () => {
+    const ids = Object.values(doc.paths)
+      .flatMap((p) => [p.get?.operationId, p.post?.operationId])
+      .filter(Boolean);
+    assert.equal(new Set(ids).size, ids.length);
+    assert.equal(doc.paths["/api/actions/actions"]?.post?.operationId, "actions");
+    assert.equal(doc.paths["/api/actions"]?.get?.operationId, "actions_2");
   });
 });

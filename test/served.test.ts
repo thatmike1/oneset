@@ -427,7 +427,9 @@ describe("the setup page", () => {
     try {
       const res = await raw(app.port, { path: "/setup" });
       const csp = String(res.headers["content-security-policy"]);
-      const script = /<script>\n([\s\S]*?)<\/script>/.exec(res.text)?.[1] ?? "";
+      // the hash covers the element's whole text, its leading newline included
+      const script = /<script>([\s\S]*?)<\/script>/.exec(res.text)?.[1] ?? "";
+      assert.ok(script.startsWith("\n"));
       const hash = createHash("sha256").update(script).digest("base64");
       assert.match(csp, /^default-src 'none';/);
       assert.ok(csp.includes(`script-src 'sha256-${hash}'`), csp);
