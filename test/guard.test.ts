@@ -3,7 +3,7 @@
 // sign-in does not start
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { doors } from "../src/doors/index.ts";
+import { doors, mcp } from "../src/doors/index.ts";
 import { notesRegistry } from "./fixtures/notes.ts";
 import { raw, type Served, serve } from "./helpers.ts";
 
@@ -259,6 +259,144 @@ describe("a public url", () => {
       assert.equal(other.status, 403);
     } finally {
       await app.close();
+    }
+  });
+});
+
+describe("the server's own bound address", () => {
+  // all of 127/8 answers on Linux, and only 127.0.0.1 is one of the guard's loopback names, so a
+  // server bound to 127.0.0.2 stands in for one bound to a docker bridge such as 172.18.0.1
+  const BOUND = "127.0.0.2";
+  const ask = (port: number, host: string, extra: { origin?: string; connect?: string } = {}) =>
+    raw(port, {
+      path: "/api/actions",
+      connect: extra.connect ?? BOUND,
+      headers: { host, ...(extra.origin ? { origin: extra.origin } : {}) },
+    });
+
+  test("with no caller and no override it stays refused, and the message says why", async () => {
+    const app = await serve(doors(notesRegistry(), { name: "notes" }), BOUND);
+    try {
+      const res = await ask(app.port, `${BOUND}:${app.port}`);
+      assert.equal(res.status, 403);
+      assert.equal(res.json().error.code, "foreign_host");
+      assert.match(
+        res.json().error.message,
+        /this server's own address.*`caller`.*`openWithoutSignIn`.*`hosts`/,
+      );
+      const mcp = await raw(app.port, {
+        method: "POST",
+        path: "/mcp",
+        connect: BOUND,
+        headers: {
+          host: `${BOUND}:${app.port}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      });
+      assert.equal(mcp.status, 403);
+      assert.match(mcp.json().error.message, /own address/);
+    } finally {
+      await app.close();
+    }
+  });
+
+  test("another foreign host's message points at hosts instead", async () => {
+    const app = await serve(doors(notesRegistry(), { name: "notes" }), BOUND);
+    try {
+      const res = await ask(app.port, "notes.example.com");
+      assert.equal(res.status, 403);
+      assert.match(res.json().error.message, /list it in `hosts`/);
+      assert.doesNotMatch(res.json().error.message, /own address/);
+    } finally {
+      await app.close();
+    }
+  });
+
+  for (const [label, options] of [
+    ["a caller", { caller: () => ({ user: "ada" }) }],
+    ["openWithoutSignIn", { openWithoutSignIn: true }],
+  ] as const) {
+    test(`with ${label} it passes as a Host, and as a page's Origin, on every door`, async () => {
+      const app = await serve(doors(notesRegistry(), { name: "notes", ...options }), BOUND);
+      try {
+        const own = `${BOUND}:${app.port}`;
+        assert.equal((await ask(app.port, own)).status, 200);
+        assert.equal((await ask(app.port, own, { origin: `http://${own}` })).status, 200);
+        const mcp = await raw(app.port, {
+          method: "POST",
+          path: "/mcp",
+          connect: BOUND,
+          headers: {
+            host: own,
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+        });
+        assert.equal(mcp.status, 200);
+        // only the address the request came in on: a neighbour, or another port, is still foreign
+        assert.equal((await ask(app.port, `127.0.0.3:${app.port}`)).status, 403);
+        assert.equal((await ask(app.port, `${BOUND}:${app.port + 1}`)).status, 403);
+        assert.equal((await ask(app.port, own, { origin: "http://127.0.0.3" })).status, 403);
+      } finally {
+        await app.close();
+      }
+    });
+  }
+
+  test("on a dual-stack socket an IPv4 client's mapped address counts as its plain one", async () => {
+    const app = await serve(doors(notesRegistry(), { name: "notes", caller: () => ({}) }), "::");
+    try {
+      assert.equal((await ask(app.port, `${BOUND}:${app.port}`)).status, 200);
+    } finally {
+      await app.close();
+    }
+  });
+
+  test("boundAddress: false keeps it closed even with a caller", async () => {
+    const app = await serve(
+      doors(notesRegistry(), { name: "notes", caller: () => ({}), boundAddress: false }),
+      BOUND,
+    );
+    try {
+      assert.equal((await ask(app.port, `${BOUND}:${app.port}`)).status, 403);
+    } finally {
+      await app.close();
+    }
+  });
+
+  test("the standalone MCP door takes it as an option", async () => {
+    const reg = notesRegistry();
+    const ping = (port: number) =>
+      raw(port, {
+        method: "POST",
+        path: "/",
+        connect: BOUND,
+        headers: {
+          host: `${BOUND}:${port}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      });
+    const closed = mcp(reg, { name: "notes" });
+    const open = mcp(reg, { name: "notes", boundAddress: true });
+    const a = await serve(async (req, res) => {
+      await closed(req, res, undefined);
+      return true;
+    }, BOUND);
+    const b = await serve(async (req, res) => {
+      await open(req, res, undefined);
+      return true;
+    }, BOUND);
+    try {
+      assert.equal((await ping(a.port)).status, 403);
+      assert.equal((await ping(b.port)).status, 200);
+    } finally {
+      await a.close();
+      await b.close();
     }
   });
 });

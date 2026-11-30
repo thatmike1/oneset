@@ -42,6 +42,13 @@ export interface ActionDef<
   long?: boolean;
   /** the app's own access string; the kit never reads it */
   access?: string;
+  /**
+   * the JSON Schema doors show for the input instead of one made from `input`, for an action
+   * described somewhere else (another app's catalog, as `remoteActions` reads it). Shown as is in
+   * every door; `input` still validates, so pair it with a loose `input` when the far side
+   * validates for itself
+   */
+  inputSchema?: JsonSchema;
   run(input: z.output<I>, ctx: Ctx): O;
 }
 
@@ -325,9 +332,25 @@ function defaultProblem(problem: KitProblem<AnyAction>): Error {
   if (problem.kind === "unknown_action") {
     return new ActionError(404, "unknown_action", `no action named ${problem.name}`);
   }
-  return new ActionError(400, "invalid_input", z.prettifyError(problem.error), {
+  return new ActionError(400, "invalid_input", plainIssues(problem.error), {
     issues: problem.error.issues,
   });
+}
+
+/**
+ * zod's issues as one plain line, `field: message; other.field: message`, for a CLI or an agent
+ * to print as is (zod's own pretty form has symbols and a line per issue). The issues themselves
+ * still go along, structured
+ */
+export function plainIssues(error: z.ZodError): string {
+  return error.issues
+    .map((issue) => {
+      const at = issue.path
+        .map((key, i) => (typeof key === "number" ? `[${key}]` : `${i > 0 ? "." : ""}${String(key)}`))
+        .join("");
+      return at ? `${at}: ${issue.message}` : issue.message;
+    })
+    .join("; ");
 }
 
 export function buildRegistry(definitions: readonly AnyAction[], hooks: Hooks = {}): Registry {
@@ -630,7 +653,7 @@ export function buildRegistry(definitions: readonly AnyAction[], hooks: Hooks = 
     const inputSchema = (def: AnyAction): JsonSchema => {
       let s = json.get(def);
       if (!s) {
-        s = z.toJSONSchema(schemaOf(def), { target: draft, io: "input" }) as JsonSchema;
+        s = def.inputSchema ?? (z.toJSONSchema(schemaOf(def), { target: draft, io: "input" }) as JsonSchema);
         json.set(def, s);
       }
       return s;

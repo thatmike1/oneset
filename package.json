@@ -19,7 +19,8 @@
     "actions",
     "cli",
     "http",
-    "zod"
+    "zod",
+    "openapi"
   ],
   "type": "module",
   "engines": {
@@ -38,6 +39,10 @@
       "types": "./dist/doors/browser.d.ts",
       "default": "./dist/doors/browser.js"
     },
+    "./remote": {
+      "types": "./dist/remote.d.ts",
+      "default": "./dist/remote.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
@@ -49,7 +54,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "check": "biome check .",
     "format": "biome check --write .",
-    "test": "node --test --test-reporter=spec --test-concurrency=1 --test-timeout=60000 'test/**/*.test.ts'",
+    "test": "node --test --test-reporter=spec --test-concurrency=1 --test-timeout=60000 --import ./test/setup.ts 'test/**/*.test.ts'",
     "pack:check": "node scripts/pack-check.mjs",
     "gate": "pnpm check && pnpm typecheck && pnpm build && pnpm test && pnpm pack:check"
   },

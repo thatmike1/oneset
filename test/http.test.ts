@@ -300,7 +300,7 @@ describe("malformed paths", () => {
     import { createServer } from "node:http";
     import { doors } from ${JSON.stringify(new URL("../src/doors/index.ts", import.meta.url).href)};
     import { notesRegistry } from ${JSON.stringify(new URL("./fixtures/notes.ts", import.meta.url).href)};
-    const handle = doors(notesRegistry(), { name: "notes" });
+    const handle = doors(notesRegistry(), { name: "notes", quiet: true });
     const server = createServer(async (req, res) => {
       if (await handle(req, res)) return;
       res.writeHead(404).end("app");

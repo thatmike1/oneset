@@ -2,6 +2,7 @@
 // everything else must compile
 import { type ActionDef, ActionError, type ActionsOf, kit } from "oneset";
 import { type ClientJob, createClient } from "oneset/client";
+import { type RemoteAction, remoteActions } from "oneset/remote";
 import { z } from "zod";
 
 type Equal<X, Y> = (<T>() => T extends X ? 1 : 2) extends <T>() => T extends Y ? 1 : 2 ? true : false;
@@ -210,3 +211,11 @@ createRegistry([add], {
   // @ts-expect-error an allow that returns a promise is refused at compile time
   allow: async () => {},
 });
+
+// remote actions are definitions any registry takes, and keep where they came from
+const relay = async () => {
+  const far: RemoteAction[] = await remoteActions({ url: "http://127.0.0.1:1", rename: (n) => `far.${n}` });
+  const there: string = far[0]?.remote.name ?? "";
+  return [createRegistry(far as never), there];
+};
+void relay;

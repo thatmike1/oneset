@@ -50,6 +50,8 @@ export function raw(
     body?: string | Buffer;
     /** send the body in pieces with no content-length */
     chunked?: boolean;
+    /** the address to connect to; default 127.0.0.1 */
+    connect?: string;
   },
 ): Promise<RawResponse> {
   return new Promise((resolve, reject) => {
@@ -59,7 +61,14 @@ export function raw(
     let responded = false;
     let dropped: Error | null = null;
     const req = request(
-      { host: "127.0.0.1", port, method: opts.method ?? "GET", path: opts.path, headers, setHost: false },
+      {
+        host: opts.connect ?? "127.0.0.1",
+        port,
+        method: opts.method ?? "GET",
+        path: opts.path,
+        headers,
+        setHost: false,
+      },
       (res) => {
         responded = true;
         const chunks: Buffer[] = [];

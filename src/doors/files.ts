@@ -93,7 +93,8 @@ export function setupLines(app: AppInfo) {
   const skill =
     `mkdir -p ~/.claude/skills/${app.slug} && curl -fsSL${auth} ${at("/skill/SKILL.md")} ` +
     `-o ~/.claude/skills/${app.slug}/SKILL.md`;
-  return { mcp, mcpJson, cli, skill };
+  const openapi = `curl -fsSL${auth} ${at("/api/openapi.json")}`;
+  return { mcp, mcpJson, cli, skill, openapi };
 }
 
 export function skillMarkdown(app: AppInfo, tools: CatalogEntry[]): string {
@@ -171,6 +172,10 @@ export function setupPage(app: AppInfo): string {
     "Skill",
     lines.skill,
     "Tells the agent when to reach for these tools.",
+  )}${block(
+    "OpenAPI",
+    lines.openapi,
+    "The HTTP API as an OpenAPI 3.1 document, for tools and clients that read one.",
   )}
 <script>
   for (const button of document.querySelectorAll("button")) {

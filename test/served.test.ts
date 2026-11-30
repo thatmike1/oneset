@@ -174,7 +174,12 @@ describe("the setup lines", () => {
     ]) {
       for (const signIn of [false, true]) {
         const lines = setupLines({ name: "Test", slug: "test", url, signIn });
-        for (const [kind, line] of Object.entries({ mcp: lines.mcp, cli: lines.cli, skill: lines.skill })) {
+        for (const [kind, line] of Object.entries({
+          mcp: lines.mcp,
+          cli: lines.cli,
+          skill: lines.skill,
+          openapi: lines.openapi,
+        })) {
           const parsed = await run("bash", ["-n", "-c", line]).then(
             () => "ok",
             (err: { stderr: string }) => err.stderr,
@@ -194,7 +199,12 @@ describe("the setup lines", () => {
   test("every shell line parses, with and without a key", async () => {
     for (const signIn of [false, true]) {
       const lines = setupLines({ name: "Keyed", slug: "keyed", url: "http://127.0.0.1:9/kit", signIn });
-      for (const [kind, line] of Object.entries({ mcp: lines.mcp, cli: lines.cli, skill: lines.skill })) {
+      for (const [kind, line] of Object.entries({
+        mcp: lines.mcp,
+        cli: lines.cli,
+        skill: lines.skill,
+        openapi: lines.openapi,
+      })) {
         const parsed = await run("bash", ["-n", "-c", line]).then(
           () => "ok",
           (err: { stderr: string }) => err.stderr,

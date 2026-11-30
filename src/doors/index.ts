@@ -6,6 +6,7 @@ import { ActionError } from "../errors.ts";
 import { type AppInfo, browserSource, cliSource, setupPage, skillMarkdown, slugOf } from "./files.ts";
 import { createGuard, type GuardOptions, isLoopback } from "./guard.ts";
 import { mcp, sendRefusal } from "./mcp.ts";
+import { openapi } from "./openapi.ts";
 import { sendError, sendJson, sendText } from "./respond.ts";
 import { openStream } from "./stream.ts";
 
@@ -19,7 +20,9 @@ export {
   mcpTools,
   PROTOCOL_VERSIONS,
 } from "./mcp.ts";
+export { type OpenApiInfo, openapi } from "./openapi.ts";
 export { errorBody } from "./respond.ts";
+export { type StdioOptions, type StdioServer, stdio } from "./stdio.ts";
 
 /** which of the kit's doors a caller is being resolved for */
 export type DoorKind = "http" | "mcp" | "stream" | "skill";
@@ -48,6 +51,11 @@ interface BaseOptions<Def, Caller> extends GuardOptions {
   /** a non-loopback host with no `caller` refuses to start unless this is set */
   openWithoutSignIn?: boolean;
   /**
+   * without a `base`, the mount says once at startup, on stderr, which root paths it answers
+   * ahead of the app's own routes; this hushes it
+   */
+  quiet?: boolean;
+  /**
    * whether a stream subscriber hears a change at all, for an app whose one stream serves parties
    * that must not learn of each other's changes (tenants). It sees the change, the subscriber's
    * caller and the caller whose run made it. Default: every subscriber, with a bare event for an
@@ -67,9 +75,12 @@ export type ResolveCaller<Caller> = (req: IncomingMessage, door: DoorKind) => Ca
 export type DoorsOptions<Def = AnyAction, Caller = any> = BaseOptions<Def, Caller> &
   (undefined extends Caller ? { caller?: ResolveCaller<Caller> } : { caller: ResolveCaller<Caller> });
 
-export type Handler = (req: IncomingMessage, res: ServerResponse) => Promise<boolean>;
+export type Handler = ((req: IncomingMessage, res: ServerResponse) => Promise<boolean>) & {
+  /** every path the mount answers, base included, so an app can check them against its own routes */
+  readonly paths: readonly string[];
+};
 
-type RouteKind = "catalog" | "run" | "mcp" | "stream" | "cli" | "skill" | "browser" | "setup";
+type RouteKind = "catalog" | "openapi" | "run" | "mcp" | "stream" | "cli" | "skill" | "browser" | "setup";
 
 /**
  * mounts every door on the app's server: `if (await handle(req, res)) return;` answers the
@@ -105,7 +116,9 @@ export function doors<R extends Registry<any, any, any, any, any>>(
         "run every action. Pass a `caller` that signs requests in, or `openWithoutSignIn: true` if that is intended.",
     );
   }
-  const guard = createGuard({ ...opts, hosts });
+  // the server's own bound address is a host it answers on once someone has decided who may call
+  const boundAddress = opts.boundAddress ?? Boolean(opts.caller || opts.openWithoutSignIn);
+  const guard = createGuard({ ...opts, hosts, boundAddress });
   const registry = reg as Registry;
   const http = registry.door({ ...(opts.http as DoorSettings), name: "http" });
   const mcpHandle = mcp(registry, {
@@ -116,6 +129,7 @@ export function doors<R extends Registry<any, any, any, any, any>>(
     // 0 is a cap too, so only a missing one falls back to the default
     ...(opts.maxBody !== undefined ? { maxBody: opts.maxBody } : {}),
     hosts,
+    boundAddress,
     ...(opts.origins ? { origins: opts.origins } : {}),
   });
   const resolve = async (req: IncomingMessage, door: DoorKind) =>
@@ -132,6 +146,7 @@ export function doors<R extends Registry<any, any, any, any, any>>(
 
   const routes: Record<string, { kind: RouteKind; methods: string[] }> = {
     "/api/actions": { kind: "catalog", methods: ["GET"] },
+    "/api/openapi.json": { kind: "openapi", methods: ["GET"] },
     // the MCP handler answers every method itself (GET and DELETE get its 405)
     "/mcp": { kind: "mcp", methods: [] },
     [`/cli/${slug}.mjs`]: { kind: "cli", methods: ["GET"] },
@@ -167,7 +182,20 @@ export function doors<R extends Registry<any, any, any, any, any>>(
     }
   }
 
-  return async function handle(req, res) {
+  const paths = [
+    "/api/actions",
+    "/api/actions/<name>",
+    "/api/actions/stream",
+    ...Object.keys(routes).filter((p) => p !== "/api/actions"),
+  ].map((p) => `${base}${p}`);
+  if (!base && !opts.quiet) {
+    console.warn(
+      `oneset: ${opts.name} answers ${paths.join(", ")} before the app's own routes ` +
+        "(the base option moves them under a prefix, quiet: true hushes this line)",
+    );
+  }
+
+  async function handle(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
     let path: string;
     try {
       path = new URL(req.url ?? "/", "http://localhost").pathname;
@@ -205,6 +233,23 @@ export function doors<R extends Registry<any, any, any, any, any>>(
         case "catalog": {
           const caller = await resolve(req, "http");
           sendJson(res, 200, { app: opts.name, actions: http.catalog(caller) });
+          break;
+        }
+        case "openapi": {
+          // what this caller may run, as the catalog lists it
+          const caller = await resolve(req, "http");
+          const info = appInfo(req);
+          sendJson(
+            res,
+            200,
+            openapi(http, caller, {
+              title: opts.name,
+              version: opts.version ?? "1.0.0",
+              ...(opts.when ? { description: opts.when } : {}),
+              url: info.url,
+              signIn: info.signIn,
+            }),
+          );
           break;
         }
         case "run": {
@@ -288,5 +333,6 @@ export function doors<R extends Registry<any, any, any, any, any>>(
       sendError(res, err);
     }
     return true;
-  };
+  }
+  return Object.assign(handle, { paths });
 }

@@ -124,7 +124,31 @@ describe("the kit's own errors", () => {
         assert.equal(err.status, 400);
         assert.equal(err.code, "invalid_input");
         assert.ok(Array.isArray(err.issues) && err.issues.length === 1);
-        assert.match(err.message, /text/);
+        assert.equal(err.message, "text: Invalid input: expected string, received number");
+      },
+    );
+  });
+
+  test("the default invalid_input message is one plain line naming every bad field", () => {
+    const reg = createRegistry([
+      defineAction({
+        name: "thing.add",
+        area: "things",
+        summary: "Add a thing",
+        mutates: true,
+        input: z.object({ name: z.string(), tags: z.array(z.string()), at: z.object({ day: z.number() }) }),
+        run: () => null,
+      }),
+    ]);
+    rejects(
+      () => reg.run("thing.add", { name: 1, tags: ["a", 2], at: { day: "x" } } as never, undefined),
+      (err) => {
+        assert.equal(
+          err.message,
+          "name: Invalid input: expected string, received number; tags[1]: Invalid input: expected string, received number; " +
+            "at.day: Invalid input: expected number, received string",
+        );
+        assert.doesNotMatch(err.message, /\n|✖/);
       },
     );
   });

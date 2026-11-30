@@ -11,6 +11,13 @@ export interface GuardOptions {
   origins?: string[];
   /** the largest body accepted, in bytes; default 1 MiB */
   maxBody?: number;
+  /**
+   * accept the address the request arrived on as its Host (`172.18.0.1:8098` for a server bound
+   * to a docker bridge), which DNS rebinding cannot produce. `doors()` turns it on when there is a
+   * `caller` or `openWithoutSignIn`; off, a server on 0.0.0.0 with no sign-in keeps its public IP
+   * closed
+   */
+  boundAddress?: boolean;
 }
 
 const LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
@@ -19,6 +26,19 @@ const LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
 export function isLoopback(host: string): boolean {
   const name = host.startsWith("[") ? host.slice(0, host.indexOf("]") + 1) : (host.split(":")[0] ?? "");
   return name === "localhost" || name === "[::1]" || /^127(\.\d{1,3}){3}$/.test(name);
+}
+
+/**
+ * the Host values that name the address a request arrived on: `172.18.0.1:8098`, `[fd00::1]:80`
+ * and the bare name on port 80. An IPv4 client on a dual-stack socket shows as ::ffff:a.b.c.d
+ */
+function ownHosts(req: IncomingMessage): string[] {
+  const address = req.socket.localAddress;
+  const port = req.socket.localPort;
+  if (!address || port === undefined) return [];
+  const ip = /^::ffff:\d+\.\d+\.\d+\.\d+$/i.test(address) ? address.slice(7) : address;
+  const name = (ip.includes(":") ? `[${ip}]` : ip).toLowerCase();
+  return port === 80 ? [`${name}:80`, name] : [`${name}:${port}`];
 }
 
 export interface Guard {
@@ -56,7 +76,17 @@ export function createGuard(options: GuardOptions = {}): Guard {
     const port = req.socket.localPort;
     const host = req.headers.host ?? "";
     if (!hostAllowed(host, port)) {
-      throw new ActionError(403, "foreign_host", `requests for host ${host || "(none)"} are refused here`);
+      const own = ownHosts(req).includes(host.toLowerCase());
+      if (!(own && options.boundAddress)) {
+        const why = own
+          ? ": it is this server's own address, which is accepted only with a `caller` or `openWithoutSignIn`, or when listed in `hosts`"
+          : "; list it in `hosts` if the app answers on it";
+        throw new ActionError(
+          403,
+          "foreign_host",
+          `requests for host ${host || "(none)"} are refused here${why}`,
+        );
+      }
     }
     const origin = req.headers.origin;
     if (origin === undefined) return;
@@ -73,6 +103,8 @@ export function createGuard(options: GuardOptions = {}): Guard {
     } catch {}
     // URL drops a default port, so compare against the bare name for :80 and :443 too
     if (originHost && (hostAllowed(originHost, port) || extraHosts.has(originHost))) return;
+    // a page served from the bound address itself, when that address is accepted as a host
+    if (originHost && options.boundAddress && ownHosts(req).includes(originHost)) return;
     throw new ActionError(403, "foreign_origin", `requests from ${origin} are refused here`);
   }
 

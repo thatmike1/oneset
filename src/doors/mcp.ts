@@ -66,7 +66,7 @@ class CallerFailed {
 }
 
 type Id = string | number;
-interface Message {
+export interface Message {
   jsonrpc: "2.0";
   id?: Id;
   method?: string;
@@ -75,7 +75,7 @@ interface Message {
   error?: unknown;
 }
 
-class RpcError extends Error {
+export class RpcError extends Error {
   readonly status: number;
   readonly rpcCode: number;
   readonly headers: Record<string, string>;
@@ -105,7 +105,7 @@ export function sendRefusal(res: ServerResponse, err: { status: number; message:
   sendRpc(res, err.status, { jsonrpc: "2.0", error: { code: -32000, message: err.message }, id: null });
 }
 
-function isMessage(m: unknown): m is Message {
+export function isMessage(m: unknown): m is Message {
   if (m === null || typeof m !== "object" || Array.isArray(m)) return false;
   const msg = m as Record<string, unknown>;
   if (msg.jsonrpc !== "2.0") return false;
@@ -275,39 +275,24 @@ export function mcpTools(door: Door, caller: unknown): Record<string, unknown>[]
   });
 }
 
-/**
- * the MCP door on its own, for an app that keeps its own routes and resolves its caller
- * itself (Tandem, diskzokej). `doors()` mounts the same handler at `/mcp`.
- */
-export function mcp<R extends Registry<any, any, any, any, any>>(
-  reg: R,
-  options: McpOptions<
-    R extends Registry<any, any, any, any, infer Def> ? Def : AnyAction,
-    R extends Registry<any, infer C, any, any, any> ? C : any
-  >,
-): McpHandler<R extends Registry<any, infer C, any, any, any> ? C : any> {
-  const {
-    name,
-    version = "1.0.0",
-    instructions,
-    maxBody: askedMaxBody,
-    draft = "draft-7",
-    hosts,
-    origins,
-    ...door
-  } = options as McpOptions;
-  const maxBody = maxBodyOf({ maxBody: askedMaxBody });
-  // the same guard doors() puts in front of every path, so a standalone mount keeps it
-  const guard = createGuard({ ...(hosts ? { hosts } : {}), ...(origins ? { origins } : {}) });
-  const tools = (reg as Registry).door({ ...door, draft, name: "mcp" });
+/** what both MCP transports share: the tools, and one request's answer for a resolved caller */
+export interface McpAnswerer {
+  tools: Door;
+  /** a request's result, or a thrown RpcError (any other throw is an internal error) */
+  answer(msg: Message, caller: unknown, signal: AbortSignal): Promise<unknown>;
+}
+
+export function mcpAnswerer(
+  reg: Registry,
+  options: Omit<DoorOptions, "name"> & { name: string; version: string; instructions?: string },
+): McpAnswerer {
+  const { name, version, instructions, ...door } = options;
+  const tools = reg.door({ ...door, name: "mcp" });
   // the kit's job reader exists only when an action is long; an app's own job.get is in actions
-  const hasLong = (reg as Registry).actions.some((def) => def.long);
-  const jobDef = hasLong ? (reg as Registry).get(JOB_ACTION) : undefined;
+  const hasLong = reg.actions.some((def) => def.long);
+  const jobDef = hasLong ? reg.get(JOB_ACTION) : undefined;
   const byTool = new Map(
-    [...(reg as Registry).actions, ...(jobDef ? [jobDef] : [])].map((def) => [
-      def.name.replaceAll(".", "_"),
-      def,
-    ]),
+    [...reg.actions, ...(jobDef ? [jobDef] : [])].map((def) => [def.name.replaceAll(".", "_"), def]),
   );
   // the kit's guidance for long actions goes after the app's own
   const guide = hasLong ? [instructions, LONG_GUIDE].filter(Boolean).join("\n\n") : instructions;
@@ -326,7 +311,7 @@ export function mcp<R extends Registry<any, any, any, any, any>>(
     // only an advertised tool name runs: `x.add` is not the tool `x_add`, though it names its action
     const def = byTool.get(tool);
     try {
-      if (!def) throw (reg as Registry).unknown(tool);
+      if (!def) throw reg.unknown(tool);
       const rendered = await tools.run(def.name, args, caller, { signal });
       if (tools.starts(def.name)) {
         const { job } = rendered as { job: { id: string } };
@@ -338,10 +323,7 @@ export function mcp<R extends Registry<any, any, any, any, any>>(
       return { content: [{ type: "text", text: toolText(rendered) }] };
     } catch (caught) {
       // a tool the door's list rule hides answers as if it did not exist, so a guess learns nothing
-      const err =
-        caught instanceof ActionError && caught.code === "not_listed"
-          ? (reg as Registry).unknown(tool)
-          : caught;
+      const err = caught instanceof ActionError && caught.code === "not_listed" ? reg.unknown(tool) : caught;
       const shape = errorShape(err);
       if (!shape) console.error("oneset: an MCP tool call failed", err);
       // the issues an HTTP caller gets in its error body, as JSON after the one-line message
@@ -384,6 +366,46 @@ export function mcp<R extends Registry<any, any, any, any, any>>(
         throw new RpcError(200, -32601, `Method not found: ${msg.method}`);
     }
   }
+
+  return { tools, answer };
+}
+
+/**
+ * the MCP door on its own, for an app that keeps its own routes and resolves its caller
+ * itself (Tandem, diskzokej). `doors()` mounts the same handler at `/mcp`.
+ */
+export function mcp<R extends Registry<any, any, any, any, any>>(
+  reg: R,
+  options: McpOptions<
+    R extends Registry<any, any, any, any, infer Def> ? Def : AnyAction,
+    R extends Registry<any, infer C, any, any, any> ? C : any
+  >,
+): McpHandler<R extends Registry<any, infer C, any, any, any> ? C : any> {
+  const {
+    name,
+    version = "1.0.0",
+    instructions,
+    maxBody: askedMaxBody,
+    draft = "draft-7",
+    hosts,
+    origins,
+    boundAddress,
+    ...door
+  } = options as McpOptions;
+  const maxBody = maxBodyOf({ maxBody: askedMaxBody });
+  // the same guard doors() puts in front of every path, so a standalone mount keeps it
+  const guard = createGuard({
+    ...(hosts ? { hosts } : {}),
+    ...(origins ? { origins } : {}),
+    ...(boundAddress !== undefined ? { boundAddress } : {}),
+  });
+  const { tools, answer } = mcpAnswerer(reg as Registry, {
+    ...door,
+    draft,
+    name,
+    version,
+    ...(instructions !== undefined ? { instructions } : {}),
+  });
 
   const resolving = async (
     req: IncomingMessage,
